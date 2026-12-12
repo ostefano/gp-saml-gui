@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import argparse
 import binascii
+import configparser
+import json
 import logging
 import os
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import threading
@@ -68,6 +71,9 @@ class SAMLLoginViewWebview:
         self.saml_result = {}
         self.verbose = args.verbose
         self.user_agent = args.user_agent or DEFAULT_USER_AGENT
+        self.username = getattr(args, "username", None)
+        self.password = getattr(args, "password", None)
+        self.op_item = getattr(args, "op_item", None)
         self.lock = threading.Lock()
         window = webview.create_window(
             title=self.WINDOW_TITLE,
@@ -82,7 +88,7 @@ class SAMLLoginViewWebview:
             args=[self.window, uri, html],
             user_agent=self.user_agent,
             debug=self.verbose > 1,
-            private_mode=False,
+            private_mode=True,
         )
 
     def create_login_window(self, window, uri: str | None, html: str | None):
@@ -138,6 +144,141 @@ class SAMLLoginViewWebview:
             fd[m.group("header")] = m.group("value")
         return fd
 
+    def _autofill(self):
+        """Inject JS to auto-fill the full login flow and click through each step.
+
+        Handles: username → password → MFA method selection → OTP code.
+        Uses polling so it works with React/SPA pages where fields are injected
+        into the DOM after the page-load event fires.
+        """
+        if not self.username and not self.password:
+            return
+
+        # Fetch OTP now so it's ready when the OTP field appears.
+        # TOTP codes are valid for 30s; the full flow typically takes <15s.
+        otp = ""
+        if self.op_item:
+            try:
+                result = subprocess.run(
+                    ["op", "item", "get", self.op_item, "--otp"],
+                    capture_output=True, text=True, check=True,
+                )
+                otp = result.stdout.strip()
+            except subprocess.CalledProcessError as e:
+                self.logger.warning("Failed to fetch OTP from 1Password: %s", e)
+
+        username_js = json.dumps(self.username or "")
+        password_js = json.dumps(self.password or "")
+        otp_js = json.dumps(otp)
+        js = f"""
+(function() {{
+    var username = {username_js};
+    var password = {password_js};
+    var otp = {otp_js};
+    var filled = {{username: false, password: false, authApp: false, mfa: false, otp: false}};
+
+    function setReactValue(el, value) {{
+        var descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (descriptor && descriptor.set) {{
+            descriptor.set.call(el, value);
+        }} else {{
+            el.value = value;
+        }}
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+    }}
+
+    function clickPrimary() {{
+        var btn = document.querySelector('button.primary-button');
+        if (btn && btn.offsetParent !== null) btn.click();
+    }}
+
+    function tryFill() {{
+        // Step 1: username
+        if (username && !filled.username) {{
+            var el = document.querySelector('#usernameInput');
+            if (el && el.offsetParent !== null && !el.value) {{
+                setReactValue(el, username);
+                filled.username = true;
+                setTimeout(clickPrimary, 400);
+                return;
+            }}
+        }}
+
+        // Step 2: password
+        if (password && !filled.password) {{
+            var el = document.querySelector('#passwordInput');
+            if (el && el.offsetParent !== null && !el.value) {{
+                setReactValue(el, password);
+                filled.password = true;
+                setTimeout(clickPrimary, 400);
+                return;
+            }}
+        }}
+
+        // Step 3: pre-MFA menu — click "Use code from authenticator app" if present
+        if (!filled.authApp) {{
+            var candidates = document.querySelectorAll('span.factorName, span.credentialValue, span.option, button, a, [role="button"]');
+            for (var i = 0; i < candidates.length; i++) {{
+                var el = candidates[i];
+                if (el.offsetParent !== null) {{
+                    var text = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (text.indexOf('use code from authenticator app') !== -1) {{
+                        filled.authApp = true;
+                        setTimeout((function(e) {{ return function() {{ e.click(); }}; }})(el), 200);
+                        return;
+                    }}
+                }}
+            }}
+        }}
+
+        // Step 5: MFA method selection — click the "Use security code from OTP" span
+        if (!filled.mfa) {{
+            var candidates = document.querySelectorAll('span.credentialValue, span.option, button, a, [role="button"]');
+            for (var i = 0; i < candidates.length; i++) {{
+                var el = candidates[i];
+                if (el.offsetParent !== null) {{
+                    var text = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (text === 'use security code from otp') {{
+                        filled.mfa = true;
+                        setTimeout((function(e) {{ return function() {{ e.click(); }}; }})(el), 200);
+                        return;
+                    }}
+                }}
+            }}
+        }}
+
+        // Step 6: OTP code
+        if (otp && !filled.otp) {{
+            var el = document.querySelector('#mobileOtpInput');
+            if (el && el.offsetParent !== null && !el.value) {{
+                setReactValue(el, otp);
+                filled.otp = true;
+                setTimeout(clickPrimary, 400);
+                return;
+            }}
+        }}
+    }}
+
+    // Poll every 150ms for up to 30s
+    var attempts = 0;
+    var interval = setInterval(function() {{
+        attempts++;
+        tryFill();
+        var allDone = (!username || filled.username) && (!password || filled.password) &&
+                      (!otp || filled.otp);
+        if (allDone || attempts > 200) {{
+            clearInterval(interval);
+        }}
+    }}, 150);
+}})();
+"""
+        try:
+            self.window.evaluate_js(js)
+        except Exception:
+            pass  # CSP on some pages (e.g. SAML ACS) blocks eval — safe to ignore
+
     def get_saml_headers(self):
         self.lock.acquire()
         if self.verbose > 1:
@@ -161,6 +302,8 @@ class SAMLLoginViewWebview:
         if self.verbose:
             self.logger.info("[SAML] Got SAML result headers: %r", fd)
         if not fd:
+            # No SAML cookies yet — still in the login flow, safe to autofill
+            self._autofill()
             self.lock.release()
             return
 
@@ -420,6 +563,30 @@ def parse_args(args=None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     p.add_argument(
         "--no-proxy", action="store_true", help="Disable system proxy settings"
     )
+    g = p.add_argument_group("Credentials (auto-fill)")
+    g.add_argument(
+        "-U",
+        "--username",
+        default=None,
+        help="Username to auto-fill in the SAML login form",
+    )
+    g.add_argument(
+        "--password",
+        default=None,
+        help="Password to auto-fill in the SAML login form",
+    )
+    g.add_argument(
+        "--config",
+        default="~/.gp-saml-gui.conf",
+        metavar="FILE",
+        help="Config file for credentials (default: %(default)s)",
+    )
+    g.add_argument(
+        "--op-item",
+        default=None,
+        metavar="ITEM",
+        help="1Password item name to fetch username/password from (requires 'op' CLI)",
+    )
     p.add_argument(
         "openconnect_extra",
         nargs="*",
@@ -441,6 +608,31 @@ def parse_args(args=None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         p.error("--key specified without --cert")
     else:
         args.cert = None
+
+    # Load credentials from config file (CLI args take precedence)
+    config_path = os.path.expanduser(args.config)
+    if os.path.exists(config_path):
+        cfg = configparser.ConfigParser()
+        cfg.read(config_path)
+        if not args.username and cfg.has_option("credentials", "username"):
+            args.username = cfg.get("credentials", "username")
+        if not args.password and cfg.has_option("credentials", "password"):
+            args.password = cfg.get("credentials", "password")
+
+    # Load credentials from 1Password (CLI args and config file take precedence)
+    if args.op_item and (not args.username or not args.password):
+        try:
+            result = subprocess.run(
+                ["op", "item", "get", args.op_item, "--fields", "username,password", "--reveal", "--format", "json"],
+                capture_output=True, text=True, check=True,
+            )
+            fields = {f["id"]: f["value"] for f in json.loads(result.stdout)}
+            if not args.username:
+                args.username = fields.get("username")
+            if not args.password:
+                args.password = fields.get("password")
+        except (subprocess.CalledProcessError, KeyError, json.JSONDecodeError) as e:
+            p.error(f"Failed to fetch credentials from 1Password: {e}")
 
     return p, args
 
